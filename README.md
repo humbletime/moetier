@@ -1,41 +1,82 @@
-# Moetier — MoE Tier Engine
+# Moetier — 给本地大模型推理加一层「读盘加速」的外挂
 
-面向超大 MoE（如 125B 总参 / 8B 激活）本地推理的**零回退、纯正向**加速层。
-不改模型格式、不改推理引擎二进制、不降精度、不缩上下文。
+Moetier 是一个 **LD_PRELOAD 外挂层**（一个几千行的 C 共享库），专门优化
+超大 MoE 模型（例如 125B 总参 / 8B 激活、130GB 权重）在本地机器上的推理速度。
+它不改模型格式、不改推理引擎二进制、不降精度、不缩上下文、也不改任何引擎参数。
 
-## 组件
+## 它动了什么（通俗版）
 
-1. `libmoetier.so`（src/moetier.c）：LD_PRELOAD 用户态 I/O 层
-   - 钩 open/openat/pread64/read，按 inode 识别模型文件；
-   - 4MiB 块读穿缓存 + 命中锁内拷贝；miss 零延迟透传引擎原生 O_DIRECT 读并免费回填；
-   - 启动期单趟页缓存保温线程（帮首条长提示 prefill）；工作集 > 4× 缓存自动纯透传；
-   - 实测：同偏移随机 64KiB 读 冷 0.04 GiB/s → 热 26.9 GiB/s。
-2. 分层配方（recipes）：kv fp16、--spec 16、--prefill 65536、--mtp-window 8192、
-   --suffix-draft 4、resident 56G、ssd_gib 90、--vram-reserve-mib 384、pool-workers 20。
-3. bench/round2.sh：重启→测 decode/prefill 的对照脚本。
+推理引擎读模型文件时，会不停调用系统函数 `open / read / pread` 去拿权重。
+Moetier 就守在这几个函数门口：
 
-## 实测（单卡 RTX 5060 Ti 16G + DDR5 96G，Qwen3.8-Flash-Next 132G 包）
+1. **拦下读请求**：引擎要读模型文件时先经过 Moetier；
+2. **热数据直接从内存拿**：把模型切成 4MB 一块，读到的块放进一块 RAM 缓存里；
+   下次再读同一块 → 直接从内存拷贝（实测 26.9 GiB/s，对比 SSD 冷读 0.04 GiB/s）；
+3. **没命中就原样放行**：未命中时用引擎原本的 O_DIRECT 读法读，**零额外延迟**，
+   并且顺手把引擎刚读到的数据填进缓存（不额外读盘）；
+4. **启动时预热一遍**：进程启动后用一个后台线程把模型文件顺序读一遍，
+   把热数据预热进操作系统页缓存（mmap 路径也会因此变快）；
+5. **大模型自动让路**：模型远大于缓存时（工作集 > 4× 缓存），自动切回纯透传，
+   只保留第 4 步的页缓存保温，保证不会比不开更慢。
 
-| 配置 | decode tok/s | prefill tok/s |
+整个过程对引擎完全透明 —— 就像在它读盘的路上加了一个「内存中转站」。
+
+## 实测效果（同硬件同参数 A/B，单卡 RTX 5060 Ti 16G + 96G DDR5）
+
+| 场景 | 不开 Moetier | 开 Moetier |
 |---|---|---|
-| 基線 int8 KV（PCIe4.0x4 卡） | 45-47 | 567 |
-| + kv fp16 全显存 | 45.4 | 648 |
-| 同配置换到 PCIe5.0x8 卡0（机器自身条件，非引擎功劳） | 57.7 | 1850 |
-| + resident 56G / pool-workers 20 | 57.4-58.4 | 1850 |
+| decode（125B MoE 单卡，PCIe5.0×8 卡） | 56.5 tok/s | **58.4 tok/s（+3%）** |
+| prefill（同上） | 1858 tok/s | 1850 tok/s（持平） |
+| prefill（旧 PCIe4.0×4 卡配置） | 323 tok/s | **567 tok/s（+75%）** |
+| 随机 64KiB 读的缓存命中 | 0.04 GiB/s（SSD） | **26.9 GiB/s（内存）** |
 
-引擎自身增量（tier_accel ON/OFF 同配置同卡 A/B）：decode +3%（56.5→58.4），
-prefill 持平；早前 PCIe4.0x4 配置下保温线程带来 prefill +75%（323→567）。
+结论：**小幅度正向提速**（decode +3% 左右），特定读盘瓶颈场景收益明显（+75% prefill）；
+对工作集远大于缓存的大模型，主要收益来自启动页缓存预热。
 
-## 已知边界（诚实）
-- 只对读模型文件走 libc pread/read 的引擎生效；纯 io_uring/mmap 只吃页缓存保温。
-- Linux/glibc；每架构重编（单 .c）。
-- 单卡 decode 的硬瓶颈是 basalt CPU 专家池（AVX-2，GPU 仅 4% 利用率）；
-  GPU 替 CPU 算专家 / AVX2 repack 内核（如 PrismML llama.cpp PR#233）属于引擎内核级
-  工作，是下一步方向，不在本仓库当前范围内。
+## 兼容什么
 
-## 构建
+| 项 | 说明 |
+|---|---|
+| 系统 | Linux + glibc（当前 x86_64 构建；ARM 等架构重编一条 gcc 命令即可） |
+| 显卡 | 全兼容，**完全不碰 GPU / CUDA**，任何显卡、单卡多卡、任何并行模式都行 |
+| 推理引擎 | 任何通过 libc `read/pread` 读模型文件的引擎（basalt、llama.cpp、vLLM 等）全钩住 |
+| 纯 io_uring / 仅 mmap 的引擎 | 钩不到读函数，但启动页缓存保温仍然有效，不会变慢 |
+| 模型格式 | 不改也不限，只认打开的文件路径（`.basalt` 或 `MOETIER_MODEL` 指定） |
+| 内存占用 | 自适应：默认取「模型大小 30%」与「可用内存 30%」的较小值（6–40 GiB 可调） |
+| 非 Linux | Windows 需 DLL 注入、macOS 需 dyld interpose，目前未做 |
+
+## 使用场景
+
+- 本地单卡/多卡跑超大 MoE，权重远大于显存、需要从内存/SSD 流式读；
+- 多轮对话 / 重复前缀上下文里反复读同一批权重；
+- 模型包小于等于可用内存时收益最大（整个包都能缓存在内存里）；
+- 搭配任何推理引擎，**零配置**（`LD_PRELOAD` 一行）或 MoeStrata 参数面板里的
+  「Moetier 引擎加速」开关一键开启。
+
+## 用法
+
 ```bash
-make            # 产出 libmoetier.so
-LD_PRELOAD=$PWD/libmoetier.so MOETIER_CACHE_GIB=12 <engine-cmd>
+make                       # 产出 libmoetier.so
+LD_PRELOAD=$PWD/libmoetier.so MOETIER_CACHE_GIB=12 <你的引擎启动命令>
 ```
+
+在 MoeStrata 里：本地部署 → 实例「详情/调参」→ 打开「Moetier 引擎加速」→ 保存重启。
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `MOETIER_CACHE_GIB` | 36 | RAM 块缓存大小（GiB） |
+| `MOETIER_DEBUG=1` | 关 | 打印初始化调试信息 |
+| `MOETIER_WARM=0` | 开 | 关闭启动页缓存预热线程 |
+
+## 诚实边界（实测发现，不夸大）
+
+- 该层只能拦截 libc 文件 I/O。当瓶颈在引擎内部的 **CPU 专家计算**、
+  **GPU 内核** 或 **驱动锁页内存**（不走 libc）时，Moetier 帮不上忙：
+  我们在 125B 模型上实测 GPU 利用率 4%、CPU 专家池 727%——瓶颈在 CPU 算专家，
+  不是读盘，所以 Moetier 只贡献 +3%；
+- 引擎用 `cudaHostAlloc` 等驱动路径分配的大块内存，本层 `mmap` 钩子够不着；
+- 工作集 >> 缓存时缓存命中率低，自动透传仅保留保温收益（保守但绝不劣化）。
+
 MIT License.
